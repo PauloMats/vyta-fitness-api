@@ -10,7 +10,7 @@ export function serializePost<T extends Post & Record<string, unknown>>(post: T,
   const counts = (post._count ?? {}) as { likes?: number; comments?: number };
 
   return {
-    ...post,
+    ...(post as Omit<T, 'likes' | '_count'>),
     likes: undefined,
     _count: undefined,
     isLikedByMe: likes.some((like) => like.userId === currentUserId),

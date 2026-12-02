@@ -1,6 +1,7 @@
 import { Injectable, UnprocessableEntityException } from '@nestjs/common';
 import { StudentImportSourcePlatform } from '@prisma/client';
 import pdfParse from 'pdf-parse';
+import { inflateRawSync } from 'node:zlib';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   ImportField,
@@ -18,24 +19,41 @@ type ParsedExerciseLine = {
   notes: string | null;
 };
 
+type ParsedWorkoutDay = {
+  order: number;
+  weekDay: number | null;
+  title: string;
+  focus: string;
+  estimatedMinutes: number | null;
+  exercises: ParsedExerciseLine[];
+};
+
+const DOCX_TEXT_PARTS = ['word/document.xml', 'word/footnotes.xml', 'word/endnotes.xml'];
+// Limite descompactado por parte: barra zip bombs sem afetar planos de treino reais.
+const MAX_DOCX_PART_BYTES = 10 * 1024 * 1024;
+
 @Injectable()
 export class StudentImportsParserService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async parse(buffer: Buffer, fileName: string, requestedSource?: StudentImportSourcePlatform) {
-    const textResult = await pdfParse(buffer);
-    const rawExtractedText = textResult.text?.trim();
+  async parse(
+    buffer: Buffer,
+    fileName: string,
+    requestedSource?: StudentImportSourcePlatform,
+    mimetype?: string,
+  ) {
+    const rawExtractedText = await this.extractText(buffer, fileName, mimetype);
     if (!rawExtractedText) {
-      throw new UnprocessableEntityException('Could not extract readable text from the PDF');
+      throw new UnprocessableEntityException('Could not extract readable text from the document');
     }
 
     const sourcePlatform = requestedSource ?? StudentImportSourcePlatform.GENERIC_PDF;
     const lines = this.toLines(rawExtractedText);
     const student = this.extractStudent(lines, rawExtractedText);
     const assessment = this.extractAssessment(lines, rawExtractedText, student);
-    const parsedExercises = this.extractExercises(lines);
-    const exerciseMatches = await this.matchExercises(parsedExercises);
-    const workoutPlan = this.buildWorkoutPlan(lines, exerciseMatches);
+    const parsedWorkoutDays = this.extractWorkoutDays(lines);
+    const exerciseMatches = await this.matchExercises(parsedWorkoutDays.flatMap((day) => day.exercises));
+    const workoutPlan = this.buildWorkoutPlan(lines, parsedWorkoutDays, exerciseMatches);
     const issues = this.buildIssues(student, assessment, workoutPlan, exerciseMatches);
     const summary = this.buildSummary(student, assessment, exerciseMatches);
 
@@ -54,6 +72,20 @@ export class StudentImportsParserService {
       exerciseMatches,
       detectedSourceHint: this.detectSourceHint(fileName, rawExtractedText),
     };
+  }
+
+  private async extractText(buffer: Buffer, fileName: string, mimetype?: string) {
+    const lowerFileName = fileName.toLowerCase();
+    const isDocx =
+      mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+      lowerFileName.endsWith('.docx');
+
+    if (isDocx) {
+      return this.extractDocxText(buffer).trim();
+    }
+
+    const textResult = await pdfParse(buffer);
+    return textResult.text?.trim() ?? '';
   }
 
   private toLines(rawText: string) {
@@ -133,29 +165,34 @@ export class StudentImportsParserService {
 
   private buildWorkoutPlan(
     lines: string[],
-    exercises: StudentImportExercisePreview[],
+    parsedDays: ParsedWorkoutDay[],
+    exerciseMatches: StudentImportExercisePreview[],
   ): StudentImportParsedData['workoutPlan'] {
     const title = this.findLineValue(lines, [
       /(?:plano de treino|treino|programa)[:\s-]+(.+)$/i,
       /^(treino [a-z0-9][^:]*)$/i,
     ]);
     const goal = this.findLineValue(lines, [/(?:objetivo|goal)[:\s-]+(.+)$/i]);
+    const matchQueue = [...exerciseMatches];
+    const days = parsedDays
+      .filter((day) => day.exercises.length > 0)
+      .map((day) => ({
+        order: day.order,
+        weekDay: day.weekDay,
+        title: day.title,
+        focus: day.focus || goal.value || 'Plano importado de documento',
+        estimatedMinutes: day.estimatedMinutes,
+        exercises: day.exercises.map(() => matchQueue.shift()).filter(Boolean) as StudentImportExercisePreview[],
+      }));
 
     return {
-      title: this.field(title.value ?? (exercises.length ? 'Treino importado' : null), title.value ? 0.86 : 0.4, title.sourceText),
+      title: this.field(
+        title.value ?? (exerciseMatches.length ? 'Treino importado' : null),
+        title.value ? 0.86 : 0.4,
+        title.sourceText,
+      ),
       goal: this.field(goal.value, goal.confidence, goal.sourceText),
-      days: exercises.length
-        ? [
-            {
-              order: 1,
-              weekDay: null,
-              title: title.value ?? 'Treino importado',
-              focus: goal.value ?? 'Plano importado de PDF',
-              estimatedMinutes: null,
-              exercises,
-            },
-          ]
-        : [],
+      days,
     };
   }
 
@@ -166,7 +203,13 @@ export class StudentImportsParserService {
 
     const library = await this.prisma.exerciseLibrary.findMany({
       where: { isActive: true },
-      select: { id: true, name: true, originalName: true, slug: true, aliases: true },
+      select: {
+        id: true,
+        name: true,
+        originalName: true,
+        slug: true,
+        aliases: true,
+      },
     });
 
     return parsedExercises.map((exercise) => {
@@ -175,7 +218,14 @@ export class StudentImportsParserService {
       let bestScore = 0;
 
       for (const candidate of library) {
-        const names = [candidate.name, candidate.originalName ?? '', candidate.slug.replace(/-/g, ' '), ...candidate.aliases]
+        // So nomes identificam o exercicio. Musculo, equipamento e tags sao
+        // compartilhados por dezenas deles ("barra" casaria com todos).
+        const names = [
+          candidate.name,
+          candidate.originalName ?? '',
+          candidate.slug.replace(/-/g, ' '),
+          ...candidate.aliases,
+        ]
           .map((value) => this.normalize(value))
           .filter(Boolean);
 
@@ -186,8 +236,7 @@ export class StudentImportsParserService {
         }
       }
 
-      const status =
-        bestScore >= 0.92 ? 'AUTO_MATCHED' : bestScore >= 0.7 ? 'MANUAL_REVIEW' : 'UNMATCHED';
+      const status = bestScore >= 0.9 ? 'AUTO_MATCHED' : bestScore >= 0.62 ? 'MANUAL_REVIEW' : 'UNMATCHED';
 
       return {
         rawExerciseName: exercise.rawExerciseName,
@@ -223,7 +272,7 @@ export class StudentImportsParserService {
       issues.push({
         fieldPath: 'student.email',
         severity: 'WARNING',
-        message: 'Email nao foi encontrado no PDF. O treinador pode completar manualmente.',
+        message: 'Email nao foi encontrado no documento. O treinador pode completar manualmente.',
       });
     }
 
@@ -231,7 +280,7 @@ export class StudentImportsParserService {
       issues.push({
         fieldPath: 'assessment.vitals.weightKg',
         severity: 'WARNING',
-        message: 'Peso nao foi identificado no PDF.',
+        message: 'Peso nao foi identificado no documento.',
       });
     }
 
@@ -273,21 +322,118 @@ export class StudentImportsParserService {
     };
   }
 
-  private extractExercises(lines: string[]): ParsedExerciseLine[] {
-    return lines
-      .map((line) =>
-        line.match(
-          /^(?<name>[A-Za-zÀ-ÿ0-9\s()\/,+.-]{4,}?)(?:\s+-\s+|\s{2,}|\s+)(?<sets>\d{1,2})\s*x\s*(?<reps>[\dA-Za-z/-]+)(?:\s*(?:-|\/|\|)\s*|\s+)?(?<rest>\d{1,3})?\s*(?:s|seg|sec|seconds?)?$/i,
-        ),
-      )
-      .filter((match): match is RegExpMatchArray & { groups: Record<string, string> } => Boolean(match?.groups?.name))
-      .map((match) => ({
-        rawExerciseName: match.groups.name.trim(),
-        sets: Number(match.groups.sets ?? '') || null,
-        reps: match.groups.reps?.trim() ?? null,
-        restSeconds: Number(match.groups.rest ?? '') || null,
-        notes: null,
-      }));
+  private extractWorkoutDays(lines: string[]): ParsedWorkoutDay[] {
+    const days: ParsedWorkoutDay[] = [];
+    let currentDay: ParsedWorkoutDay | null = null;
+
+    for (const line of lines) {
+      const heading = this.parseWorkoutHeading(line, days.length + 1);
+      if (heading) {
+        currentDay = heading;
+        days.push(currentDay);
+        continue;
+      }
+
+      const exercise = this.parseExerciseLine(line);
+      if (!exercise) {
+        continue;
+      }
+
+      if (!currentDay) {
+        currentDay = {
+          order: 1,
+          weekDay: null,
+          title: 'Treino importado',
+          focus: 'Plano importado de documento',
+          estimatedMinutes: null,
+          exercises: [],
+        };
+        days.push(currentDay);
+      }
+
+      currentDay.exercises.push(exercise);
+    }
+
+    return days;
+  }
+
+  private parseWorkoutHeading(line: string, order: number): ParsedWorkoutDay | null {
+    const normalized = this.normalize(line);
+    const weekDays: Array<{ weekDay: number; pattern: RegExp; label: string }> = [
+      { weekDay: 1, pattern: /\bsegunda\b|\bseg\b/, label: 'Segunda-feira' },
+      { weekDay: 2, pattern: /\bterca\b|\bterça\b|\bter\b/, label: 'Terca-feira' },
+      { weekDay: 3, pattern: /\bquarta\b|\bqua\b/, label: 'Quarta-feira' },
+      { weekDay: 4, pattern: /\bquinta\b|\bqui\b/, label: 'Quinta-feira' },
+      { weekDay: 5, pattern: /\bsexta\b|\bsex\b/, label: 'Sexta-feira' },
+      { weekDay: 6, pattern: /\bsabado\b|\bsábado\b|\bsab\b/, label: 'Sabado' },
+      { weekDay: 7, pattern: /\bdomingo\b|\bdom\b/, label: 'Domingo' },
+    ];
+    const isWorkoutLabel = /^(treino|dia|sessao|sessão)\s+([a-z0-9]|superior|inferior|full|push|pull|legs)\b/i.test(line);
+    const weekDay = weekDays.find((item) => item.pattern.test(normalized));
+    const hasExercisePrescription = /\d{1,2}\s*(?:x|series?|s[eé]ries)\s*\d/i.test(line);
+
+    if ((!isWorkoutLabel && !weekDay) || hasExercisePrescription) {
+      return null;
+    }
+
+    return {
+      order,
+      weekDay: weekDay?.weekDay ?? null,
+      title: line.replace(/[:\-–—]\s*$/, '').trim() || weekDay?.label || `Dia ${order}`,
+      focus: weekDay?.label ?? 'Plano importado de documento',
+      estimatedMinutes: this.extractEstimatedMinutes(line),
+      exercises: [],
+    };
+  }
+
+  private parseExerciseLine(line: string): ParsedExerciseLine | null {
+    const cleaned = line.replace(/^[•*\-\d.)\s]+/, '').trim();
+    const lower = cleaned.toLowerCase();
+    const blockedPrefixes = [
+      'aluno',
+      'nome',
+      'email',
+      'telefone',
+      'objetivo',
+      'observacao',
+      'observações',
+      'data',
+      'peso',
+      'altura',
+      'descanso',
+      'aquecimento',
+    ];
+
+    if (cleaned.length < 6 || blockedPrefixes.some((prefix) => lower.startsWith(`${prefix}:`))) {
+      return null;
+    }
+
+    const compactMatch = cleaned.match(
+      /^(?<name>[A-Za-zÀ-ÿ0-9\s()\/,+.-]{3,}?)\s*(?:[-:–—]\s*)?(?<sets>\d{1,2})\s*(?:x|×)\s*(?<reps>[\dA-Za-zÀ-ÿ/-]+)(?:\s*(?:[-/|–—]\s*|\s+)(?<rest>\d{2,3})\s*(?:s|seg|sec|seconds?)?)?/i,
+    );
+    const seriesMatch =
+      compactMatch ??
+      cleaned.match(
+        /^(?<name>[A-Za-zÀ-ÿ0-9\s()\/,+.-]{3,}?)\s*(?:[-:–—]\s*)?(?<sets>\d{1,2})\s*s[eé]ries?\s*(?:de)?\s*(?<reps>[\dA-Za-zÀ-ÿ/-]+)(?:.*?(?<rest>\d{2,3})\s*(?:s|seg|sec|seconds?))?/i,
+      );
+
+    if (!seriesMatch?.groups?.name) {
+      return null;
+    }
+
+    const rawExerciseName = seriesMatch.groups.name.replace(/\s+/g, ' ').trim();
+    const normalizedName = this.normalize(rawExerciseName);
+    if (normalizedName.split(' ').length === 1 && normalizedName.length < 4) {
+      return null;
+    }
+
+    return {
+      rawExerciseName,
+      sets: Number(seriesMatch.groups.sets ?? '') || null,
+      reps: seriesMatch.groups.reps?.trim() ?? null,
+      restSeconds: Number(seriesMatch.groups.rest ?? '') || null,
+      notes: this.extractExerciseNotes(cleaned),
+    };
   }
 
   private extractCircumferences(lines: string[]) {
@@ -320,6 +466,132 @@ export class StudentImportsParserService {
         return { kind: definition.kind, side: 'NONE' as const, valueMm: found.value, confidence: found.confidence };
       })
       .filter((item) => item.valueMm !== null);
+  }
+
+  private extractEstimatedMinutes(line: string) {
+    const match = line.match(/(\d{2,3})\s*(?:min|minutos)/i);
+    return match?.[1] ? Number(match[1]) : null;
+  }
+
+  private extractExerciseNotes(line: string) {
+    const noteMatch = line.match(/(?:obs|nota|note)[:\s-]+(.+)$/i);
+    return noteMatch?.[1]?.trim() ?? null;
+  }
+
+  private extractDocxText(buffer: Buffer) {
+    const entries = this.readZipEntries(buffer);
+    const documentParts = DOCX_TEXT_PARTS
+      .map((name) => entries.get(name))
+      .filter((entry): entry is Buffer => Boolean(entry));
+
+    if (!documentParts.length) {
+      throw new UnprocessableEntityException('Could not find readable DOCX document content');
+    }
+
+    return documentParts.map((entry) => this.xmlToText(entry.toString('utf8'))).join('\n').trim();
+  }
+
+  private readZipEntries(buffer: Buffer) {
+    const entries = new Map<string, Buffer>();
+    const endOfCentralDirectoryOffset = this.findZipEndOfCentralDirectory(buffer);
+
+    if (endOfCentralDirectoryOffset < 0) {
+      throw new UnprocessableEntityException('Invalid DOCX file');
+    }
+
+    const centralDirectorySize = buffer.readUInt32LE(endOfCentralDirectoryOffset + 12);
+    const centralDirectoryOffset = buffer.readUInt32LE(endOfCentralDirectoryOffset + 16);
+    if (
+      centralDirectoryOffset < 0 ||
+      centralDirectorySize < 0 ||
+      centralDirectoryOffset + centralDirectorySize > buffer.length
+    ) {
+      throw new UnprocessableEntityException('Invalid DOCX central directory');
+    }
+
+    let cursor = centralDirectoryOffset;
+    const end = centralDirectoryOffset + centralDirectorySize;
+
+    while (cursor + 46 <= end && cursor + 46 <= buffer.length && buffer.readUInt32LE(cursor) === 0x02014b50) {
+      const compressionMethod = buffer.readUInt16LE(cursor + 10);
+      const compressedSize = buffer.readUInt32LE(cursor + 20);
+      const fileNameLength = buffer.readUInt16LE(cursor + 28);
+      const extraLength = buffer.readUInt16LE(cursor + 30);
+      const commentLength = buffer.readUInt16LE(cursor + 32);
+      const localHeaderOffset = buffer.readUInt32LE(cursor + 42);
+      const fileNameEnd = cursor + 46 + fileNameLength;
+
+      if (fileNameEnd > buffer.length || localHeaderOffset + 30 > buffer.length) {
+        break;
+      }
+
+      const fileName = buffer.toString('utf8', cursor + 46, cursor + 46 + fileNameLength);
+      if (buffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+        cursor += 46 + fileNameLength + extraLength + commentLength;
+        continue;
+      }
+
+      const localFileNameLength = buffer.readUInt16LE(localHeaderOffset + 26);
+      const localExtraLength = buffer.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + localFileNameLength + localExtraLength;
+      if (dataStart + compressedSize > buffer.length) {
+        cursor += 46 + fileNameLength + extraLength + commentLength;
+        continue;
+      }
+
+      const compressed = buffer.subarray(dataStart, dataStart + compressedSize);
+
+      if (!DOCX_TEXT_PARTS.includes(fileName)) {
+        cursor += 46 + fileNameLength + extraLength + commentLength;
+        continue;
+      }
+
+      if (compressionMethod === 0) {
+        entries.set(fileName, Buffer.from(compressed));
+      } else if (compressionMethod === 8) {
+        try {
+          entries.set(fileName, inflateRawSync(compressed, { maxOutputLength: MAX_DOCX_PART_BYTES }));
+        } catch {
+          throw new UnprocessableEntityException('Could not decompress DOCX content');
+        }
+      }
+
+      cursor += 46 + fileNameLength + extraLength + commentLength;
+    }
+
+    return entries;
+  }
+
+  private findZipEndOfCentralDirectory(buffer: Buffer) {
+    if (buffer.length < 22) {
+      return -1;
+    }
+
+    const signature = 0x06054b50;
+    const minimumOffset = Math.max(0, buffer.length - 0xffff - 22);
+
+    for (let offset = buffer.length - 22; offset >= minimumOffset; offset -= 1) {
+      if (buffer.readUInt32LE(offset) === signature) {
+        return offset;
+      }
+    }
+
+    return -1;
+  }
+
+  private xmlToText(xml: string) {
+    return xml
+      .replace(/<w:tab\/>/g, '\t')
+      .replace(/<w:br\/>/g, '\n')
+      .replace(/<\/w:p>/g, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n');
   }
 
   private detectSourceHint(fileName: string, rawText: string) {
@@ -420,14 +692,21 @@ export class StudentImportsParserService {
 
     let best = 0;
     const rawTokens = new Set(raw.split(' ').filter(Boolean));
+    const rawCompact = raw.replace(/\s+/g, '');
 
     for (const candidate of candidates) {
       if (!candidate) {
         continue;
       }
 
+      const candidateCompact = candidate.replace(/\s+/g, '');
+
       if (candidate === raw) {
         return 1;
+      }
+
+      if (candidateCompact === rawCompact) {
+        best = Math.max(best, 0.98);
       }
 
       if (candidate.includes(raw) || raw.includes(candidate)) {
@@ -440,8 +719,43 @@ export class StudentImportsParserService {
       if (union > 0) {
         best = Math.max(best, overlap / union);
       }
+
+      best = Math.max(best, this.normalizedEditSimilarity(rawCompact, candidateCompact) * 0.9);
     }
 
     return best;
+  }
+
+  private normalizedEditSimilarity(left: string, right: string) {
+    if (!left || !right) {
+      return 0;
+    }
+
+    const distance = this.levenshteinDistance(left, right);
+    return 1 - distance / Math.max(left.length, right.length);
+  }
+
+  private levenshteinDistance(left: string, right: string) {
+    const previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+    const current = Array.from({ length: right.length + 1 }, () => 0);
+
+    for (let leftIndex = 1; leftIndex <= left.length; leftIndex += 1) {
+      current[0] = leftIndex;
+
+      for (let rightIndex = 1; rightIndex <= right.length; rightIndex += 1) {
+        const substitutionCost = left[leftIndex - 1] === right[rightIndex - 1] ? 0 : 1;
+        current[rightIndex] = Math.min(
+          previous[rightIndex] + 1,
+          current[rightIndex - 1] + 1,
+          previous[rightIndex - 1] + substitutionCost,
+        );
+      }
+
+      for (let index = 0; index < previous.length; index += 1) {
+        previous[index] = current[index];
+      }
+    }
+
+    return previous[right.length];
   }
 }

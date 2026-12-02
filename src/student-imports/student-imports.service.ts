@@ -48,7 +48,11 @@ export class StudentImportsService {
     private readonly parser: StudentImportsParserService,
   ) {}
 
-  async createFromPdf(user: JwtUser, file: { buffer: Buffer; filename: string }, sourcePlatform?: string) {
+  async createFromDocument(
+    user: JwtUser,
+    file: { buffer: Buffer; filename: string; mimetype?: string },
+    sourcePlatform?: string,
+  ) {
     const requestedSource = this.parseSourcePlatform(sourcePlatform);
 
     const job = await this.prisma.studentImportJob.create({
@@ -61,7 +65,7 @@ export class StudentImportsService {
     });
 
     try {
-      const parsed = await this.parser.parse(file.buffer, file.filename, requestedSource);
+      const parsed = await this.parser.parse(file.buffer, file.filename, requestedSource, file.mimetype);
       const created = await this.prisma.$transaction(async (tx) => {
         await tx.studentImportJob.update({
           where: { id: job.id },
@@ -567,7 +571,6 @@ export class StudentImportsService {
     }>,
   ): StudentImportPreview {
     const parsedData = this.parseParsedData(job.parsedData);
-    const mappingSummary = this.parseMappingSummary(job.mappingSummary);
     const storedMatches = new Map(
       job.exerciseMatches.map((match) => [
         this.normalize(match.rawExerciseName),
@@ -584,24 +587,97 @@ export class StudentImportsService {
         },
       ]),
     );
-
-    return {
-      ...parsedData,
-      workoutPlan: {
-        ...parsedData.workoutPlan,
-        days: parsedData.workoutPlan.days.map((day) => ({
-          ...day,
-          exercises: day.exercises.map((exercise) => storedMatches.get(this.normalize(exercise.rawExerciseName)) ?? exercise),
-        })),
-      },
-      issues: job.issues.map((issue) => ({
+    const workoutPlan = {
+      ...parsedData.workoutPlan,
+      days: parsedData.workoutPlan.days.map((day) => ({
+        ...day,
+        exercises: day.exercises.map((exercise) => storedMatches.get(this.normalize(exercise.rawExerciseName)) ?? exercise),
+      })),
+    };
+    const summary = this.recalculateSummary(parsedData, workoutPlan);
+    const issues = this.filterResolvedIssues(
+      job.issues.map((issue) => ({
         fieldPath: issue.fieldPath,
-        severity: issue.severity,
+        severity: issue.severity as StudentImportPreview['issues'][number]['severity'],
         message: issue.message,
         suggestedValue: issue.suggestedValue ?? undefined,
       })),
-      summary: mappingSummary.summary,
+      {
+        student: parsedData.student,
+        assessment: parsedData.assessment,
+        workoutPlan,
+      },
+    );
+
+    return {
+      ...parsedData,
+      workoutPlan,
+      issues,
+      summary,
     };
+  }
+
+  private recalculateSummary(
+    parsedData: StudentImportParsedData,
+    workoutPlan: StudentImportPreview['workoutPlan'],
+  ): StudentImportMappingSummary['summary'] {
+    const fields = [
+      ...Object.values(parsedData.student),
+      parsedData.assessment.assessmentDate,
+      parsedData.assessment.assessmentType,
+      ...Object.values(parsedData.assessment.vitals),
+    ];
+    const recognizedFields = fields.filter((field) => field.value !== null && field.value !== undefined && field.value !== '').length;
+    const exercises = workoutPlan.days.flatMap((day) => day.exercises);
+
+    return {
+      recognizedFields,
+      pendingFields: Math.max(0, fields.length - recognizedFields),
+      autoMatchedExercises: exercises.filter((item) => item.status === StudentImportMatchStatus.AUTO_MATCHED).length,
+      manualReviewExercises: exercises.filter((item) => item.status === StudentImportMatchStatus.MANUAL_REVIEW).length,
+      unmatchedExercises: exercises.filter((item) => item.status === StudentImportMatchStatus.UNMATCHED || !item.matchedExerciseLibraryId).length,
+    };
+  }
+
+  private filterResolvedIssues(
+    issues: StudentImportPreview['issues'],
+    preview: Pick<StudentImportPreview, 'student' | 'assessment' | 'workoutPlan'>,
+  ): StudentImportPreview['issues'] {
+    const exercisesByName = new Map(
+      preview.workoutPlan.days
+        .flatMap((day) => day.exercises)
+        .map((exercise) => [this.normalize(exercise.rawExerciseName), exercise]),
+    );
+
+    return issues.filter((issue) => {
+      if (issue.fieldPath === 'student.fullName') {
+        return !this.hasImportValue(preview.student.fullName);
+      }
+
+      if (issue.fieldPath === 'student.email') {
+        return !this.hasImportValue(preview.student.email);
+      }
+
+      if (issue.fieldPath === 'assessment.vitals.weightKg') {
+        return !this.hasImportValue(preview.assessment.vitals.weightKg);
+      }
+
+      if (issue.fieldPath === 'workoutPlan.days') {
+        return preview.workoutPlan.days.length === 0;
+      }
+
+      if (issue.fieldPath.startsWith('workoutPlan.exercises.')) {
+        const rawExerciseName = issue.fieldPath.replace('workoutPlan.exercises.', '');
+        const exercise = exercisesByName.get(this.normalize(rawExerciseName));
+        return !exercise?.matchedExerciseLibraryId;
+      }
+
+      return true;
+    });
+  }
+
+  private hasImportValue(field: { value?: unknown } | null | undefined) {
+    return field?.value !== null && field?.value !== undefined && field.value !== '';
   }
 
   private toJobResponse(
@@ -620,7 +696,7 @@ export class StudentImportsService {
       confirmedAssessmentId: job.confirmedAssessmentId,
       createdAt: job.createdAt,
       updatedAt: job.updatedAt,
-      preview: this.toPreview(job),
+      preview: job.parsedData ? this.toPreview(job) : null,
     };
   }
 

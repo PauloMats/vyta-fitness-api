@@ -46,10 +46,17 @@ export class StudentImportsController {
   async create(@CurrentUser() user: JwtUser, @Req() request: MultipartRequest) {
     const file = await request.file();
     if (!file) {
-      throw new BadRequestException('PDF file is required');
+      throw new BadRequestException('PDF or DOCX file is required');
     }
-    if (file.mimetype !== 'application/pdf' && !file.filename.toLowerCase().endsWith('.pdf')) {
-      throw new BadRequestException('Only PDF files are supported');
+
+    const filename = file.filename.toLowerCase();
+    const isPdf = file.mimetype === 'application/pdf' || filename.endsWith('.pdf');
+    const isDocx =
+      file.mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+      filename.endsWith('.docx');
+
+    if (!isPdf && !isDocx) {
+      throw new BadRequestException('Only PDF and DOCX files are supported');
     }
 
     const sourcePlatform =
@@ -59,10 +66,11 @@ export class StudentImportsController {
         ? String(file.fields.sourcePlatform.value)
         : undefined;
 
-    return this.studentImportsService.createFromPdf(
+    return this.studentImportsService.createFromDocument(
       user,
       {
         filename: file.filename,
+        mimetype: file.mimetype,
         buffer: await file.toBuffer(),
       },
       sourcePlatform,
